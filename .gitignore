@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+.ipynb_checkpoints/
+data/
+results/
+catboost_info/
+.env
+.env.*
