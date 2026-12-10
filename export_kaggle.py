@@ -42,6 +42,8 @@ notebook = {
     "cells": [
         {"id": "intro", "cell_type": "markdown", "metadata": {}, "source": intro.splitlines(keepends=True)},
         code_cell("prepare", prepare),
+        code_cell("features", "%%writefile /kaggle/temp/vehicle_features.py\n"
+                  + (ROOT / "vehicle_features.py").read_text(encoding="utf-8")),
         code_cell("benchmark", "%%writefile /kaggle/temp/car_price_benchmark.py\n"
                   + (ROOT / "benchmark.py").read_text(encoding="utf-8")),
         code_cell("run", run),

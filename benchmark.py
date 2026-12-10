@@ -1,12 +1,19 @@
 """Compare comparable-car medians and quantile boosting on later listings."""
 
 import argparse
+import hashlib
 import json
+import platform
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import catboost
 from catboost import CatBoostRegressor, Pool
+
+from vehicle_features import (
+    CAT_FEATURES, FEATURES, TRIM_FEATURES, UNKNOWN, add_trim_features, cohort_key,
+)
 
 
 SOURCE = "austinreese/craigslist-carstrucks-data"
@@ -14,12 +21,7 @@ QUANTILES = [0.1, 0.5, 0.9]
 PRICE_BOUNDS = (1_000, 100_000)
 MIN_GROUP = 30
 RARE_MODEL_THRESHOLD = 20
-UNKNOWN = "(unknown)"
-CAT_FEATURES = [
-    "manufacturer", "model", "state", "condition", "type", "fuel",
-    "transmission", "drive", "title_status", "cylinders",
-]
-FEATURES = CAT_FEATURES + ["age", "odometer"]
+MIN_CALIBRATION_GROUP = 200
 GROUPS = (
     ("manufacturer", "model", "year", "mileage_bin", "state"),
     ("manufacturer", "model", "year", "mileage_bin"),
@@ -84,13 +86,18 @@ def load_listings(path):
 
 def temporal_split(listings):
     days = listings["day"].drop_duplicates().sort_values().tolist()
-    if len(days) < 10:
-        raise ValueError("Expected at least ten distinct listing days")
-    validation_start, test_start = days[len(days) * 70 // 100], days[len(days) * 85 // 100]
+    if len(days) < 20:
+        raise ValueError("Expected at least twenty distinct listing days")
+    validation_start, calibration_start, test_start = (
+        days[len(days) * fraction // 100] for fraction in (70, 80, 85)
+    )
     return {
         "train": listings.loc[listings["day"] < validation_start].reset_index(drop=True),
         "validation": listings.loc[
-            (listings["day"] >= validation_start) & (listings["day"] < test_start)
+            (listings["day"] >= validation_start) & (listings["day"] < calibration_start)
+        ].reset_index(drop=True),
+        "calibration": listings.loc[
+            (listings["day"] >= calibration_start) & (listings["day"] < test_start)
         ].reset_index(drop=True),
         "test": listings.loc[listings["day"] >= test_start].reset_index(drop=True),
     }
@@ -112,7 +119,7 @@ def comparable_prices(train, test):
     return estimates, selected_group
 
 
-def fit_boosted_prices(train, validation):
+def fit_boosted_prices(train, validation, features):
     model = CatBoostRegressor(
         loss_function="MultiQuantile:alpha=0.1,0.5,0.9",
         iterations=400,
@@ -123,8 +130,9 @@ def fit_boosted_prices(train, validation):
         allow_writing_files=False,
         verbose=50,
     )
-    training = Pool(train[FEATURES], np.log1p(train["price"]), cat_features=CAT_FEATURES)
-    tuning = Pool(validation[FEATURES], np.log1p(validation["price"]), cat_features=CAT_FEATURES)
+    categorical = [column for column in features if column not in ("age", "odometer")]
+    training = Pool(train[features], np.log1p(train["price"]), cat_features=categorical)
+    tuning = Pool(validation[features], np.log1p(validation["price"]), cat_features=categorical)
     model.fit(training, eval_set=tuning, early_stopping_rounds=40, use_best_model=True)
     return model
 
@@ -139,10 +147,59 @@ def measure(actual, estimate):
     }
 
 
+def predict(model, table):
+    features = model.feature_names_
+    return np.sort(np.expm1(model.predict(table[features])), axis=1)
+
+
+def model_frequency(table, counts):
+    return counts.reindex(
+        pd.MultiIndex.from_frame(table[["manufacturer", "model"]]), fill_value=0
+    ).to_numpy()
+
+
+def calibration_groups(table, train_counts):
+    return np.array([
+        cohort_key(age, count, RARE_MODEL_THRESHOLD)
+        for age, count in zip(table["age"], train_counts)
+    ])
+
+
+def fit_calibration(actual, estimates, groups):
+    scores = np.stack((estimates[:, 0] - actual, actual - estimates[:, 2]), axis=1)
+    buckets = {"global": np.ones(len(groups), dtype=bool)}
+    for group in np.unique(groups):
+        if (groups == group).sum() >= MIN_CALIBRATION_GROUP:
+            buckets[str(group)] = groups == group
+    offsets = {}
+    for group, mask in buckets.items():
+        group_scores = scores[mask]
+        size = len(group_scores)
+        rank = min(size - 1, int(np.ceil((size + 1) * 0.9)) - 1)
+        bounds = np.maximum(0, np.sort(group_scores, axis=0)[rank])
+        offsets[group] = {"rows": size, "lower": float(bounds[0]), "upper": float(bounds[1])}
+    return offsets
+
+
+def calibrate(estimates, groups, offsets):
+    adjusted = estimates.copy()
+    for group in np.unique(groups):
+        offset = offsets.get(group, offsets["global"])
+        adjusted[groups == group, 0] -= offset["lower"]
+        adjusted[groups == group, 2] += offset["upper"]
+    return adjusted
+
+
+def sha256_file(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
 def run(data_path, output):
     listings, audit = load_listings(data_path)
+    listings = add_trim_features(listings)
     splits = temporal_split(listings)
-    train, validation, test = (splits[key] for key in ("train", "validation", "test"))
+    train, validation, calibration, test = splits.values()
     split_summary = {
         name: {"rows": len(table), "from": str(table["day"].min().date()),
                "through": str(table["day"].max().date())}
@@ -151,20 +208,40 @@ def run(data_path, output):
     print(json.dumps({"audit": audit, "splits": split_summary}, indent=2), flush=True)
 
     baseline, comparable_group = comparable_prices(train, test)
-    model = fit_boosted_prices(train, validation)
-    raw_boosted = np.expm1(model.predict(test[FEATURES]))
-    crossed = np.any(np.diff(raw_boosted, axis=1) < 0, axis=1)
-    boosted = np.sort(raw_boosted, axis=1)
+    counts = train.groupby(["manufacturer", "model"], observed=True).size()
+    train_counts = model_frequency(test, counts)
+    validation_recent = validation.loc[validation["age"].le(3)]
+    selection = validation_recent if len(validation_recent) >= 100 else validation
+    variants = {"structured": FEATURES, "with_trim": TRIM_FEATURES}
+    models, validation_scores, estimates = {}, {}, {"comparable_median": baseline}
+    for name, features in variants.items():
+        print(f"Training {name}", flush=True)
+        models[name] = fit_boosted_prices(train, validation, features)
+        selection_estimate = predict(models[name], selection)
+        residuals = selection["price"].to_numpy()[:, None] - selection_estimate
+        quantiles = np.array(QUANTILES)
+        validation_scores[name] = float(
+            np.maximum(residuals * quantiles, residuals * (quantiles - 1)).mean()
+        )
+        estimates[name] = predict(models[name], test)
 
-    model_keys = ["manufacturer", "model"]
-    counts = train.groupby(model_keys, observed=True).size()
-    train_counts = counts.reindex(pd.MultiIndex.from_frame(test[model_keys]), fill_value=0).to_numpy()
+    selected = min(validation_scores, key=validation_scores.get)
+    model = models[selected]
+    offsets = fit_calibration(
+        calibration["price"].to_numpy(),
+        predict(model, calibration),
+        calibration_groups(calibration, model_frequency(calibration, counts)),
+    )
+    estimates["calibrated"] = calibrate(
+        estimates[selected], calibration_groups(test, train_counts), offsets
+    )
     cohorts = {
         "all": np.ones(len(test), dtype=bool),
         "rare_model": train_counts < RARE_MODEL_THRESHOLD,
         "common_model": train_counts >= RARE_MODEL_THRESHOLD,
         "unseen_model": train_counts == 0,
         "recent_model_year": test["age"].to_numpy() <= 3,
+        "recent_rare_model": (test["age"].to_numpy() <= 3) & (train_counts < RARE_MODEL_THRESHOLD),
     }
     actual = test["price"].to_numpy()
     metrics = {
@@ -177,25 +254,58 @@ def run(data_path, output):
         "rare_model_train_count_below": RARE_MODEL_THRESHOLD,
         "recent_max_age_years": 3,
         "minimum_comparable_group_size": MIN_GROUP,
-        "trees": model.tree_count_,
-        "boosted_intervals_reordered": int(crossed.sum()),
+        "trees": {name: candidate.tree_count_ for name, candidate in models.items()},
+        "model_selection": {
+            "cohort": "recent_model_year" if selection is validation_recent else "all",
+            "rows": len(selection),
+            "validation_pinball_loss_usd": validation_scores,
+            "selected": selected,
+        },
+        "calibration_offsets_usd": offsets,
+        "identified_trim": {
+            name: int(table["trim"].ne(UNKNOWN).sum()) for name, table in splits.items()
+        },
         "audit": audit,
         "splits": split_summary,
         "test_metrics": {
-            name: {"comparable_median": measure(actual[mask], baseline[mask]),
-                   "quantile_boosting": measure(actual[mask], boosted[mask])}
+            name: {
+                method: measure(actual[mask], predictions[mask])
+                for method, predictions in estimates.items()
+            }
             for name, mask in cohorts.items() if mask.any()
         },
     }
 
     output.mkdir(parents=True, exist_ok=True)
     (output / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
-    model.save_model(str(output / "quantile_boosting.cbm"))
+    model_path = output / "quantile_boosting.cbm"
+    model.save_model(str(model_path))
+    manifest = {
+        "format_version": 1,
+        "dataset": SOURCE,
+        "dataset_sha256": sha256_file(data_path),
+        "model_sha256": sha256_file(model_path),
+        "features": model.feature_names_,
+        "selected_variant": selected,
+        "calibration_offsets_usd": offsets,
+        "rare_model_threshold": RARE_MODEL_THRESHOLD,
+        "observed_through": split_summary["train"]["through"],
+        "splits": split_summary,
+        "python": platform.python_version(),
+        "catboost": catboost.__version__,
+        "pandas": pd.__version__,
+        "numpy": np.__version__,
+    }
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (output / "model_counts.json").write_text(
+        json.dumps({f"{make}|{name}": count for (make, name), count in counts.items()}),
+        encoding="utf-8",
+    )
     predictions = test[["day", "manufacturer", "model", "year", "state", "odometer", "price"]].copy()
     predictions["train_model_count"] = train_counts
     predictions["comparable_group"] = comparable_group
-    for name, estimates in (("baseline", baseline), ("boosted", boosted)):
-        predictions[[f"{name}_{quantile}" for quantile in ("p10", "p50", "p90")]] = np.round(estimates, 2)
+    for name, prices in estimates.items():
+        predictions[[f"{name}_{quantile}" for quantile in ("p10", "p50", "p90")]] = np.round(prices, 2)
     predictions.to_csv(output / "test_predictions.csv", index=False)
     print("FINAL_METRICS", json.dumps(metrics), flush=True)
 

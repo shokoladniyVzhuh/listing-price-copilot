@@ -1,45 +1,71 @@
-# Used-car price intervals
+# Listing Price Copilot
 
-Estimate the asking price of a used car and show a price interval based on historical Craigslist listings. The benchmark compares a median of comparable cars with CatBoost trained to predict three price quantiles.
+Listing Price Copilot turns a short vehicle description into an editable draft and suggests an asking price with an estimated range. The pricing model uses historical US Craigslist listings and is evaluated on listings posted after training.
 
-## Reproduce the benchmark
+## Demo
 
-- On Kaggle, import `used_car_price_kaggle.ipynb`, attach [Craigslist Cars and Trucks Data](https://www.kaggle.com/datasets/austinreese/craigslist-carstrucks-data), and run the notebook on CPU.
-- Locally, download `vehicles.csv` from the same dataset and run the following commands in this directory.
+**Extract vehicle details.** Paste `Toyota Camry SE 2022, 42k miles` and select **Extract fields**. The editor shows the words behind each extracted value. You can edit any field or leave optional details blank.
 
-```bash
-python -m pip install "pandas>=2.0" numpy catboost
-python benchmark.py --data /path/to/vehicles.csv
-```
+![Vehicle draft showing extracted make, model, trim, year, and mileage with source snippets](docs/draft-extraction.png)
 
-Outputs are written to `results/`. The directory contains the metrics, per-listing test predictions, and the CatBoost model. Run `python export_kaggle.py` after changing the benchmark to refresh the notebook.
+**Estimate and save.** Add a state code such as `ca`, select **Estimate asking price**, and accept or edit the suggestion before saving. Reopen the draft from the sidebar to see which fields came from the text, which you entered, and which price came from the model.
 
-## Evaluation
+![Reopened Toyota Camry draft showing the suggested price, range, and field provenance](docs/saved-price-estimate.png)
 
-The target is the historical asking price in US dollars. The evaluated listings have an identifiable make and model, a model year from 1990 through the year after posting, an asking price of $1,000–$100,000, and a recorded odometer reading of up to 300,000 miles. The benchmark keeps the earliest eligible record when a valid VIN or the listing text plus vehicle fields identify a repeat.
+## Run the UI locally
 
-The train, validation, and test sets occupy consecutive, non-overlapping date ranges. The split uses approximately 70%, 15%, and 15% of unique posting days. CatBoost uses the middle period for early stopping. Comparable price quantiles and model frequencies use only the training period.
+1. Clone the repository and install dependencies with Python 3.11 or newer. A virtual environment is recommended.
 
-The baseline takes the 10th, 50th, and 90th empirical price percentiles from the most specific comparable group with at least 30 training examples. It backs off from make, model, model year, mileage band, and state toward broader groups. CatBoost predicts the same quantiles on the log-price scale from listing attributes. Both systems use the median as their point estimate.
+   ```bash
+   git clone https://github.com/shokoladniyVzhuh/listing-price-copilot.git
+   cd listing-price-copilot
+   python -m pip install -r requirements.txt
+   ```
 
-MAE measures point error in dollars. Coverage is the share of observed prices inside the p10–p90 interval, whose nominal coverage is 80%. Mean width measures the average distance between the endpoints. Rare models have fewer than 20 training listings for their normalized make and model string. Recent model years have a vehicle age of three years or less at posting time. The cohorts can overlap.
+2. Download `vehicles.csv` from [Craigslist Cars and Trucks Data](https://www.kaggle.com/datasets/austinreese/craigslist-carstrucks-data), put it in `data/`, and train the model.
 
-## Results
+   ```bash
+   python benchmark.py --data data/vehicles.csv
+   python verify_run.py
+   ```
 
-[Kaggle run v3](https://www.kaggle.com/code/nikitaselezenev/used-car-price-intervals) trained on 108,974 listings from Sep 30–Oct 23, 2026, validated on 22,666 listings from Oct 24–28, and tested on 24,749 listings from Oct 29–Nov 3. CatBoost finished with 400 trees. Each metric cell shows comparable-car baseline / quantile boosting.
+   To train on Kaggle instead, import [the included notebook](used_car_price_kaggle.ipynb), attach the dataset, and run it on CPU. Download `quantile_boosting.cbm`, `manifest.json`, and `model_counts.json` from your notebook's **Output** tab and place them in the local `results/` directory.
 
-| Test cohort | Listings | MAE | Coverage | Mean interval width |
+3. Start the editor and open [localhost:8501](http://127.0.0.1:8501).
+
+   ```bash
+   python -m streamlit run app.py --server.address 127.0.0.1
+   ```
+
+Drafts are saved locally in `data/drafts.sqlite3`. An accepted price retains its interval, model version, and input fields. If the vehicle details change, the editor asks you to refresh the estimate or enter your own price.
+
+## Benchmark results
+
+On **24,749 listings posted October 29–November 3, 2026**, the final model reduced MAE from **$5,024 to $2,820** compared with the median of comparable cars. Its calibrated intervals covered **81.4%** of observed prices at an average width of **$8,873**, compared with **74.5%** and **$14,748** for the baseline.
+
+| Test cohort | Listings | MAE, baseline → final | Coverage, raw → calibrated | Width, raw → calibrated |
 |---|---:|---:|---:|---:|
-| All listings | 24,749 | $5,024 / $2,841 | 74.5% / 78.3% | $14,748 / $8,545 |
-| Rare models | 8,000 | $5,763 / $3,537 | 76.0% / 77.8% | $16,664 / $10,424 |
-| Common models | 16,749 | $4,672 / $2,509 | 73.8% / 78.6% | $13,833 / $7,647 |
-| Unseen models | 2,401 | $6,581 / $4,317 | 76.1% / 78.5% | $18,220 / $12,854 |
-| Vehicles up to 3 years old | 1,862 | $11,543 / $6,319 | 67.1% / 75.0% | $25,486 / $18,125 |
+| All listings | 24,749 | $5,024 → $2,820 | 78.3% → 81.4% | $8,510 → $8,873 |
+| Rare models | 8,000 | $5,763 → $3,502 | 77.7% → 79.5% | $10,439 → $10,699 |
+| Vehicles up to 3 years old | 1,862 | $11,543 → $6,197 | 74.9% → 77.4% | $18,110 → $18,898 |
+| Recent and rare models | 740 | $12,595 → $7,434 | 73.9% → 74.9% | $22,041 → $22,309 |
 
-CatBoost reduced overall MAE by 43.4% and mean interval width by 42.1%. Its largest coverage shortfall was among vehicles up to three years old. The test spans six days, and all results apply to the filtered US listings in this snapshot.
+The raw and calibrated intervals use the same CatBoost model and median. Adding trim features reduced MAE from **$2,841 to $2,820** overall and from **$6,319 to $6,197** for vehicles up to three years old. Calibration improved coverage but widened intervals. Coverage for recent rare models stayed below the 80% target. That cohort had too few calibration examples for its own offsets and used pooled offsets.
 
-## Proposed follow-up
+## How the evaluation works
 
-Reserve a chronological calibration period after model selection, then compare raw and calibrated intervals on an untouched later period. Report coverage and width for newer vehicles, rare models, and their overlap. Rolling backtests across more snapshots would show whether the results hold across changing market conditions.
+- **Data.** The target is the advertised asking price in USD. Listings have a known make and model, a model year from 1990 through the year after posting, a price of $1,000–$100,000, and a recorded odometer reading up to 300,000 miles. The earliest eligible listing is kept when a valid VIN or matching listing text and vehicle fields identify a repeat.
+- **Time split.** Training used September 30–October 23, validation used October 24–27, and calibration used October 28. The test period came afterward. The six-day test and one-day calibration window limit what this benchmark shows about other periods and markets.
+- **Models.** The baseline looks up p10, p50, and p90 prices in the most specific comparable group with at least 30 training listings. CatBoost learns those quantiles on the log-price scale. Validation selects between CatBoost with and without trim features. Calibration adjusts the lower and upper bounds separately for groups with at least 200 calibration listings.
+- **Cohorts and metrics.** Rare models have fewer than 20 training listings for their normalized make and model. The same vehicle can be in both the recent and rare cohorts. MAE measures the error of the median estimate in dollars. Coverage measures how often the advertised price falls within the interval. Width is the average distance between its endpoints.
 
-Use a single train-and-evaluate command and record the input dataset version, split dates, model version, and metrics next to the model artifact. A draft-listing UI could let sellers paste a description, review fields extracted with a reference to the original text, and request a price interval from confirmed fields. Saved drafts would retain each field's source, including manual entry, extracted text, and a model suggestion.
+## Project files
+
+| Path | Purpose |
+|---|---|
+| [`benchmark.py`](benchmark.py) and [`vehicle_features.py`](vehicle_features.py) | Data validation, comparable prices, model training, calibration, and evaluation |
+| [`verify_run.py`](verify_run.py) | Checks the model checksum and recomputes test metrics from saved predictions |
+| [`app.py`](app.py), [`drafts.py`](drafts.py), and [`pricing.py`](pricing.py) | Streamlit editor, field extraction, SQLite drafts, and model inference |
+| [`export_kaggle.py`](export_kaggle.py) | Regenerates the standalone Kaggle notebook from the training code |
+
+Each run writes metrics, per-listing predictions, and a manifest with the split dates, model and dataset checksums, and library versions to `results/`.
